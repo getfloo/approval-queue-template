@@ -29,9 +29,15 @@ describe("committed migration", () => {
       expect(columns).toContain(`"${column}" text`);
       expect(columns).not.toContain(`"${column}" text NOT NULL`);
     }
-    expect(sql).not.toMatch(/FOREIGN KEY/);
+    expect(sql).not.toMatch(/REFERENCES "users"/i);
+    expect(sql).not.toMatch(/ALTER TABLE "requests"[^;]*FOREIGN KEY/i);
     expect(sql).toContain('ON "requests" USING btree ("status","created_at")');
     expect(sql).toContain('ON "requests" USING btree ("requested_by_id","created_at")');
+  });
+
+  it("keeps one receipt per caller and event, linked to an existing request", () => {
+    expect(tables.get("request_receipts")).toContain('PRIMARY KEY("via","actor_id","source_id")');
+    expect(sql).toContain('FOREIGN KEY ("request_id") REFERENCES "requests"("id")');
   });
 
   it("keeps SQL portable across managed tenant schemas", () => {

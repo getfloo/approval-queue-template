@@ -20,7 +20,26 @@ local_db() {
     DATABASE_URL=postgres:///postgres "$@"
 }
 tsx="$PWD/node_modules/.bin/tsx"
+# Apply the last pre-receipt schema and write through its original columns.
+runner="$PWD/scripts/migrate.ts"
+mkdir "$d/previous"
+cp -R drizzle "$d/previous/drizzle"
+node - "$d/previous/drizzle/meta/_journal.json" <<'JS'
+const fs = require("node:fs");
+const path = process.argv[2];
+const journal = JSON.parse(fs.readFileSync(path, "utf8"));
+const next = journal.entries.findIndex(entry => entry.tag === "0003_request_receipts");
+if (next < 1) throw Error("Missing receipt migration");
+journal.entries = journal.entries.slice(0, next);
+fs.writeFileSync(path, JSON.stringify(journal));
+JS
+(cd "$d/previous" && local_db "$tsx" "$runner")
+legacy_insert="INSERT INTO requests (title, category, justification, requested_by_id, requested_by_name, requested_via)
+  VALUES ('Existing order', 'purchase', 'Stock', 'legacy', 'Staff', 'app')"
+local_db psql -Xq -v ON_ERROR_STOP=1 -c "$legacy_insert"
 local_db "$tsx" scripts/migrate.ts
+# A still-running old client can submit an unkeyed request during rollout.
+local_db psql -Xq -v ON_ERROR_STOP=1 -c "$legacy_insert"
 local_db node_modules/.bin/vitest run tests/postgres.test.ts
 local_db "$tsx" scripts/migrate.ts
 
@@ -40,7 +59,6 @@ ALTER TABLE requests ADD COLUMN scratch boolean;
 --> statement-breakpoint
 SELECT 1 / 0;
 SQL
-runner="$PWD/scripts/migrate.ts"
 if (cd "$d" && local_db "$tsx" "$runner") >"$d/error" 2>&1; then
   echo "Expected the test migration to fail" >&2
   exit 1
@@ -48,6 +66,15 @@ fi
 grep -q 'division by zero' "$d/error" || { cat "$d/error" >&2; exit 1; }
 result=$(local_db psql -XAt -v ON_ERROR_STOP=1 -c "
   SELECT status, decision_comment, (SELECT count(*) FROM information_schema.columns
-    WHERE table_name='requests' AND column_name='scratch') FROM requests")
+    WHERE table_name='requests' AND column_name='scratch') FROM requests WHERE requested_by_id='sales'")
 [ "$result" = "approved|In budget|0" ] || { echo "Unexpected request result: $result" >&2; exit 1; }
 echo "PASS: 1 approved request, 1 conflicting decision, failed migration rolled back"
+
+pg_ctl -D "$d/db" -l "$d/server.log" -m fast -w restart >/dev/null
+local_db env FIXTURE_PHASE=restarted node_modules/.bin/vitest run tests/postgres.test.ts
+counts=$(local_db psql -XAt -v ON_ERROR_STOP=1 -c "
+  SELECT count(*) FILTER (WHERE requested_by_id='legacy'),
+         count(*) FILTER (WHERE requested_by_id='warehouse'),
+         (SELECT count(*) FROM request_receipts WHERE source_id='po-417') FROM requests")
+[ "$counts" = "2|1|2" ] || { echo "Unexpected replay counts: $counts" >&2; exit 1; }
+echo "PASS: 2 legacy rows, 1 request after retry, separate receipts for 2 consumers"
