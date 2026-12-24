@@ -1,0 +1,53 @@
+#!/bin/sh
+# Use a fresh database over a private Unix socket.
+set -eu
+cd "$(dirname "$0")/.."
+for tool in initdb pg_ctl psql node; do
+  command -v "$tool" >/dev/null || { echo "Missing $tool on PATH" >&2; exit 1; }
+done
+d=$(mktemp -d /tmp/floo-check.XXXXXXXX)
+cleanup() {
+  if [ -f "$d/db/postmaster.pid" ]; then
+    pg_ctl -D "$d/db" -m fast -w stop >/dev/null || return 1
+  fi
+  rm -r "$d"
+}
+trap cleanup EXIT
+initdb -D "$d/db" -U tester -A trust --locale=C -E UTF8 >/dev/null
+pg_ctl -D "$d/db" -l "$d/server.log" -o "-k $d -c listen_addresses='' -p 5432" -w start >/dev/null
+local_db() {
+  env -i PATH="$PATH" HOME="$d" PGHOST="$d" PGUSER=tester PGDATABASE=postgres PGPORT=5432 \
+    DATABASE_URL=postgres:///postgres "$@"
+}
+tsx="$PWD/node_modules/.bin/tsx"
+local_db "$tsx" scripts/migrate.ts
+local_db node_modules/.bin/vitest run tests/postgres.test.ts
+local_db "$tsx" scripts/migrate.ts
+
+# Add a deliberately failing migration in a scratch copy. The real journal
+# and all applied SQL stay untouched.
+cp -R drizzle "$d/drizzle"
+node - "$d/drizzle/meta/_journal.json" <<'JS'
+const fs = require("node:fs");
+const path = process.argv[2];
+const journal = JSON.parse(fs.readFileSync(path, "utf8"));
+const last = journal.entries.at(-1);
+journal.entries.push({ ...last, idx: last.idx + 1, when: last.when + 1, tag: "test_failure" });
+fs.writeFileSync(path, JSON.stringify(journal));
+JS
+cat > "$d/drizzle/test_failure.sql" <<'SQL'
+ALTER TABLE requests ADD COLUMN scratch boolean;
+--> statement-breakpoint
+SELECT 1 / 0;
+SQL
+runner="$PWD/scripts/migrate.ts"
+if (cd "$d" && local_db "$tsx" "$runner") >"$d/error" 2>&1; then
+  echo "Expected the test migration to fail" >&2
+  exit 1
+fi
+grep -q 'division by zero' "$d/error" || { cat "$d/error" >&2; exit 1; }
+result=$(local_db psql -XAt -v ON_ERROR_STOP=1 -c "
+  SELECT status, decision_comment, (SELECT count(*) FROM information_schema.columns
+    WHERE table_name='requests' AND column_name='scratch') FROM requests")
+[ "$result" = "approved|In budget|0" ] || { echo "Unexpected request result: $result" >&2; exit 1; }
+echo "PASS: 1 approved request, 1 conflicting decision, failed migration rolled back"

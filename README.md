@@ -1,8 +1,8 @@
-# Approval queue template for floo
+# Approval queue template for Floo
 
 An internal approval queue: team members submit requests for discounts, purchases, access or time off, and admins approve or reject them with a comment.
 
-![Approval queue running on floo, with sample data](docs/screenshot.png)
+![Approval queue running on Floo, with sample data](docs/screenshot.png)
 
 ## What you get
 
@@ -12,26 +12,40 @@ An internal approval queue: team members submit requests for discounts, purchase
 - **Managed Postgres.** Tables and migrations with Drizzle, applied once per deploy.
 - **An agent API.** List, submit and decide requests over a key-authenticated JSON API, described by a generated OpenAPI document, so an agent can work the same queue your team does.
 
-## Deploy with your agent
+## Run the first request locally
 
-Paste this into Claude Code, Codex or Cursor:
-
-```text
-Deploy the template at https://github.com/getfloo/approval-queue-template on floo for me.
-Follow https://getfloo.com/agents.md to create a floo-hosted project, replace its
-starter code with this template's files (keep the project's [app] name in
-floo.app.toml), push, and give me the live URL.
-```
-
-Or by hand: click **Use this template** on GitHub to create your own repository, then deploy it from a clone:
+Use Node.js 24 and PostgreSQL 17 with `initdb`, `pg_ctl` and `psql` on `PATH`. In a fresh clone on macOS or Linux, run as a regular user.
 
 ```sh
-git clone https://github.com/<you>/<your-repo>.git
-cd <your-repo>
+npm ci --ignore-scripts --no-audit --no-fund
+scripts/test-postgres
+```
+
+The test submits a request through the API handler. A second consumer sees an empty queue and the submitter gets 403 on a decision. Two authorized reviewers race to approve. One gets 200 and one gets 409. The test reruns the migrations, then fails a new migration in a temporary copy and verifies that the new column disappeared and the decision remained.
+
+Expect `PASS: 1 approved request, 1 conflicting decision, failed migration rolled back`. The template wraps its migrations in a transaction. An app rollback only changes which code serves traffic.
+
+The [test](tests/postgres.test.ts) uses a disposable Postgres database on a private Unix socket. It skips the hosted gateway and needs no keys. `floo dev` below uses your app's dev database instead.
+
+## Deploy with your agent
+
+Open the [template page](https://getfloo.com/templates/approval-queue) or [create your own repository](https://github.com/getfloo/approval-queue-template/generate). For [Claude Code](https://getfloo.com/docs/guides/agent-setup#allow-floo-commands), [Codex](https://getfloo.com/docs/deploy/codex) or another agent with terminal access, start in a clone of your copy.
+
+```text
+Read AGENTS.md and floo.app.toml. Keep the existing routes, access settings and migration command.
+Run the local Postgres check in the README. Confirm the target org and app name with me.
+Run floo deploy --preflight --json. Report any setup steps and wait for approval before deploying dev.
+```
+
+For a [Floo-hosted project](https://getfloo.com/docs/deploy/without-github), keep your project's app name when copying the template files. For your GitHub repository, commit and push any app name change before deploying. Use the [Floo CLI](https://getfloo.com/docs/introduction) from your own clone.
+
+```sh
+floo auth login
+floo deploy --preflight --json
 floo deploy
 ```
 
-`floo deploy` connects your repository, creates the app named in `floo.app.toml` and deploys it. If floo has no access to the repository yet, it stops with a link to install the floo GitHub App; finish that and run `floo deploy` again.
+`floo deploy` connects your repository, creates the app named in `floo.app.toml` and deploys it. If Floo has no access to the repository yet, it stops with a link to install the Floo GitHub App; finish that and run `floo deploy` again.
 
 Invite your team. Admins can approve; members can only submit:
 
@@ -39,6 +53,12 @@ Invite your team. Admins can approve; members can only submit:
 floo apps invite finance@example.com --role admin
 floo apps invite rep@example.com --role member
 ```
+
+## Verify dev
+
+Use a member account to submit a purchase. Have an admin approve it in `/queue`, then reopen the request as the member and check the reviewer, comment and time. The submit endpoint creates a new row on every call. Check the queue before resending after a timeout.
+
+If dev still serves the previous revision, check `floo status --json` and open the [failed migration log](https://getfloo.com/docs/guides/deploy-migration-failed) for the failed deploy ID. Restore any edited migration from Git and add a new one. Check schema compatibility before a [code rollback](https://getfloo.com/docs/guides/rollbacks).
 
 ## Customize
 
@@ -53,8 +73,9 @@ Give your agent prompts like these:
 ## Local development
 
 ```sh
-npm install
+npm ci
 floo dev --fixture-user you@example.com --fixture-role admin
+# In another terminal in the same directory
 floo run --service web -- npm run seed
 ```
 
@@ -69,9 +90,9 @@ floo run --service web -- npm run seed
 | `/requests/[id]` | The requester and admins | Details, audit trail, and the approve/reject form for admins |
 | `/queue` | Admins | Every request, filtered by status and category |
 | `/api-docs` | Everyone | The API reference |
-| `/api/*` | Members' floo keys and app API keys | The JSON API |
+| `/api/*` | Members' Floo keys and app API keys | The JSON API |
 
-**Roles.** floo sends each signed-in person's role (`admin` or `member`) to the app. The server checks it on every page and action; hiding a button is never the permission.
+**Roles.** Floo sends each signed-in person's role (`admin` or `member`) to the app. The server checks it on every page and action; hiding a button is never the permission.
 
 **Data model.** One `requests` table: title, category (`discount`, `purchase`, `access`, `time_off`, `other`), optional amount, justification, status (`pending`, `approved`, `rejected`), who submitted it, and who decided, when and with what comment. A request is decided once. A `users` table keeps the people who have signed in.
 
