@@ -16,7 +16,7 @@ trap cleanup EXIT
 initdb -D "$d/db" -U tester -A trust --locale=C -E UTF8 >/dev/null
 pg_ctl -D "$d/db" -l "$d/server.log" -o "-k $d -c listen_addresses='' -p 5432" -w start >/dev/null
 local_db() {
-  env -i PATH="$PATH" HOME="$d" PGHOST="$d" PGUSER=tester PGDATABASE=postgres PGPORT=5432 \
+  env -i PATH="$PATH" HOME="$d" FIXTURE_DIR="$d" PGHOST="$d" PGUSER=tester PGDATABASE=postgres PGPORT=5432 \
     DATABASE_URL=postgres:///postgres "$@"
 }
 tsx="$PWD/node_modules/.bin/tsx"
@@ -75,6 +75,8 @@ local_db env FIXTURE_PHASE=restarted node_modules/.bin/vitest run tests/postgres
 counts=$(local_db psql -XAt -v ON_ERROR_STOP=1 -c "
   SELECT count(*) FILTER (WHERE requested_by_id='legacy'),
          count(*) FILTER (WHERE requested_by_id='warehouse'),
+         count(*) FILTER (WHERE requested_by_id='dispatch' AND status='approved'),
          (SELECT count(*) FROM request_receipts WHERE source_id='po-417') FROM requests")
-[ "$counts" = "2|1|2" ] || { echo "Unexpected replay counts: $counts" >&2; exit 1; }
+[ "$counts" = "2|1|1|2" ] || { echo "Unexpected replay counts: $counts" >&2; exit 1; }
 echo "PASS: 2 legacy rows, 1 request after retry, separate receipts for 2 consumers"
+echo "PASS: sender resumed one purchase, late reply kept the approval"

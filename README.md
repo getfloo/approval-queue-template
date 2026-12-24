@@ -84,6 +84,14 @@ Send this JSON to `POST /api/requests` with an app API key scoped to `api`. Stor
 
 [Migration 0003](drizzle/0003_request_receipts.sql) adds a receipt table. The [handler](lib/requests.ts) saves the receipt and request in one transaction. Keep receipts for as long as senders can retry. Wait until every serving revision handles `sourceId` before enabling retries. Pause retries before rolling back to older code, which ignores the field. Check the queue manually for submissions made on older revisions.
 
+### Recover when the sender stops
+
+Run `scripts/test-postgres` with Node 24. Expect `PASS: sender resumed one purchase, late reply kept the approval`.
+
+The [sender](examples/approval-sender.ts) saves the purchase in SQLite before its first attempt. A [test transport](tests/postgres.test.ts) calls the app's handler and holds back the first response. A reviewer approves the request. The sender process exits without saving a receipt. After Postgres restarts, a new sender reads its pending event from disk and recovers the approved request. Delivering the old pending response last leaves the approval intact.
+
+Use one private, durable file per app environment. This example takes whole-number purchase amounts and a callback that posts the saved JSON with the consumer's current key. Keep the key outside the file. Check errors before retrying. A 409 needs reconciliation with the original event. An empty outbox means every submission has a request ID. Poll the queue separately for later decisions.
+
 ## Customize
 
 Give your agent prompts like these:

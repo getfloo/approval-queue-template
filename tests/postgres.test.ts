@@ -1,3 +1,4 @@
+import { readFileSync, writeFileSync } from "node:fs";
 import { expect, it, vi } from "vitest";
 import { getRequest, listRequests } from "@/lib/requests";
 import { GET, POST } from "@/app/api/requests/route";
@@ -97,4 +98,68 @@ it.skipIf(!local || !restarted)("returns the saved decision from a new process a
   expect(saved).toMatchObject({ status: "approved", decisionComment: "Reviewed" });
   const history = await (await GET(request("warehouse"))).json();
   expect(history.requests).toEqual([saved]);
+});
+
+// First sender process. The test transport holds the delayed reply outside the
+// sender. The sender exits without an acknowledgement. Its only state is SQLite.
+it.skipIf(!local || restarted)("persists the purchase before the first attempt", async () => {
+  const { openSender } = await import("../examples/approval-sender");
+  const sender = openSender(`${process.env.FIXTURE_DIR}/outbox.sqlite`, "dispatch");
+  try {
+    const event = {
+      sourceId: "dispatch-9", category: "purchase" as const, title: "Labels", amount: 12, justification: "Shipping",
+    };
+    sender.save(event);
+    expect(() => sender.save({ ...event, amount: 13 })).toThrow("different purchase");
+    await expect(sender.send(event.sourceId, async payload => {
+      const reply = await POST(request("dispatch", JSON.parse(payload)));
+      expect(reply.status).toBe(201);
+      const pending = await reply.json();
+      writeFileSync(`${process.env.FIXTURE_DIR}/late.json`, JSON.stringify(pending));
+      const decision = await decide(request("finance", { decision: "approved" }, true), {
+        params: Promise.resolve({ id: pending.request.id }),
+      });
+      expect(decision.status).toBe(200);
+      throw Error("Reply lost");
+    })).rejects.toThrow("Reply lost");
+    expect(sender.unsent()).toEqual(["dispatch-9"]);
+  } finally {
+    sender.close();
+  }
+});
+
+it.skipIf(!local || !restarted)("reconciles the original purchase after both processes restart", async () => {
+  const { openSender } = await import("../examples/approval-sender");
+  const file = `${process.env.FIXTURE_DIR}/outbox.sqlite`;
+  const other = openSender(file, "other-sender");
+  expect(other.unsent()).toEqual([]);
+  other.close();
+  const sender = openSender(file, "dispatch");
+  try {
+    const [id] = sender.unsent();
+    expect(id).toBe("dispatch-9");
+    await expect(sender.send(id, async () => new Response(null, { status: 409 }))).rejects.toThrow("409");
+    expect(sender.unsent()).toEqual([id]);
+    const result = await sender.send(id, async payload => {
+      const response = await POST(request("dispatch", JSON.parse(payload)));
+      expect(response.status).toBe(200);
+      return response;
+    });
+    expect(result.status).toBe("approved");
+    const late = readFileSync(`${process.env.FIXTURE_DIR}/late.json`, "utf8");
+    expect(await sender.reconcile(id, new Response(late, { status: 201 }))).toEqual(result);
+    const mismatched = JSON.parse(late).request;
+    await expect(sender.reconcile(id, Response.json({
+      request: { ...mismatched, requestedById: "other-sender" },
+    }))).rejects.toThrow("does not match");
+    await expect(sender.reconcile(id, Response.json({
+      request: { ...mismatched, id: crypto.randomUUID() },
+    }))).rejects.toThrow("Conflicting request ID");
+    expect(sender.unsent()).toEqual([]);
+    expect(await sender.send(id, async () => { throw Error("Already acknowledged"); })).toEqual(result);
+    const history = await (await GET(request("dispatch"))).json();
+    expect(history.requests).toMatchObject([{ id: result.requestId, status: "approved" }]);
+  } finally {
+    sender.close();
+  }
 });
