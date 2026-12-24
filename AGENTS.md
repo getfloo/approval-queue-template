@@ -54,6 +54,11 @@ is calling in `X-Floo-*` headers; it strips any the client sent.
   `admin`, or a key holding the `approvals.decide` scope (or `*`). It decides who
   sees every request and who may approve or reject. Check it on the server in
   every page, action and route that needs it; the nav link is only a hint.
+- Persist a stable `sourceId` before calling `POST /api/requests`. Retry the same
+  fields under the same consumer after an interrupted response. A 200 replay
+  returns the current request. A 409 means changed input. If you extend the
+  form, include the new fields in the input hash in `submitOnce` and test replay.
+  Keep receipts when keys rotate. Older revisions ignore `sourceId`.
 - A request is decided once: `decideRequest` updates only a `pending` row. The
   decider's id, name (`"api"` for an unnamed key consumer) and `app`/`api` origin
   are copied onto the row for the audit trail.

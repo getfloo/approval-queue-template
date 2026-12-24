@@ -1,8 +1,9 @@
 import "server-only";
-import { and, desc, eq, type SQL } from "drizzle-orm";
+import { createHash } from "node:crypto";
+import { and, desc, eq, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import { getDb } from "@/db";
-import { requests } from "@/db/schema";
+import { requestReceipts, requests } from "@/db/schema";
 import type { Caller } from "@/lib/identity";
 import { CATEGORIES, MAX_TEXT_LENGTH, MAX_TITLE_LENGTH, STATUSES } from "@/lib/request-fields";
 
@@ -39,6 +40,11 @@ export const RequestInput = z.object({
     .meta({ description: "Optional. Money, days, seats: whatever the request is measured in. Stored to 2 decimals." }),
   justification: text(MAX_TEXT_LENGTH, `Explain why, in up to ${MAX_TEXT_LENGTH.toLocaleString("en-US")} characters.`)
     .meta({ description: "Why this should be approved." }),
+});
+
+export const SubmissionInput = RequestInput.extend({
+  sourceId: z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/, "Use 1 to 128 letters, digits or ._:- for sourceId.")
+    .optional().meta({ description: "Stable source event ID per caller. Reuse with the same fields on retry." }),
 });
 
 export const DecisionInput = z.object({
@@ -78,7 +84,9 @@ export async function listRequests(
   scope: "visible" | "own" = "visible",
 ): Promise<ApprovalRequest[]> {
   const conditions: SQL[] = [];
-  if (scope === "own" || !canDecide(caller)) conditions.push(eq(requests.requestedById, caller.id));
+  if (scope === "own" || !canDecide(caller)) {
+    conditions.push(eq(requests.requestedById, caller.id), eq(requests.requestedVia, actorFrom(caller).via));
+  }
   if (filter.status) conditions.push(eq(requests.status, filter.status));
   if (filter.category) conditions.push(eq(requests.category, filter.category));
   return getDb().select().from(requests).where(and(...conditions)).orderBy(desc(requests.createdAt));
@@ -88,19 +96,47 @@ export async function listRequests(
 export async function getRequest(caller: Caller, id: string): Promise<ApprovalRequest | null> {
   if (!z.uuid().safeParse(id).success) return null;
   const [request] = await getDb().select().from(requests).where(eq(requests.id, id));
-  if (!request || (!canDecide(caller) && request.requestedById !== caller.id)) return null;
-  return request;
+  if (!request) return null;
+  const owns = request.requestedById === caller.id && request.requestedVia === actorFrom(caller).via;
+  return owns || canDecide(caller) ? request : null;
+}
+
+function requestValues(caller: Caller, input: z.infer<typeof RequestInput>) {
+  const actor = actorFrom(caller);
+  return { ...input, requestedById: actor.id, requestedByName: actor.name, requestedVia: actor.via };
 }
 
 export async function createRequest(caller: Caller, input: z.infer<typeof RequestInput>): Promise<ApprovalRequest> {
-  const actor = actorFrom(caller);
-  const [request] = await getDb().insert(requests).values({
-    ...input,
-    requestedById: actor.id,
-    requestedByName: actor.name,
-    requestedVia: actor.via,
-  }).returning();
+  const [request] = await getDb().insert(requests).values(requestValues(caller, input)).returning();
   return request;
+}
+
+export class SourceConflict extends Error {}
+
+/** Serialize one source event, including the gap before its first receipt exists. */
+export async function submitOnce(caller: Caller, sourceId: string, input: z.infer<typeof RequestInput>) {
+  const values = requestValues(caller, input);
+  const scope = { via: values.requestedVia, actorId: caller.id, sourceId };
+  // Explicit field order makes JSON property order irrelevant. Retries can come
+  // from a replacement key, after a rename, or after a reviewer decided.
+  const inputHash = createHash("sha256").update(JSON.stringify([
+    input.title, input.category, input.amount ?? null, input.justification,
+  ])).digest("hex");
+  return getDb().transaction(async tx => {
+    // A lock collision only serializes unrelated callers. Match the full key below.
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${JSON.stringify(scope)}, 0))`);
+    const [receipt] = await tx.select({ request: requests, inputHash: requestReceipts.inputHash })
+      .from(requestReceipts).innerJoin(requests, eq(requests.id, requestReceipts.requestId))
+      .where(and(eq(requestReceipts.via, scope.via), eq(requestReceipts.actorId, scope.actorId),
+        eq(requestReceipts.sourceId, sourceId)));
+    if (receipt) {
+      if (receipt.inputHash !== inputHash) throw new SourceConflict("This sourceId already has different request details.");
+      return { request: receipt.request, replayed: true };
+    }
+    const [request] = await tx.insert(requests).values(values).returning();
+    await tx.insert(requestReceipts).values({ ...scope, inputHash, requestId: request.id });
+    return { request, replayed: false };
+  });
 }
 
 /**

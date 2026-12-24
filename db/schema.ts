@@ -1,4 +1,4 @@
-import { index, numeric, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
+import { index, numeric, pgTable, primaryKey, text, timestamp, uuid } from "drizzle-orm/pg-core";
 
 /** People who have signed in, synced from the gateway on every page load. */
 export const users = pgTable("users", {
@@ -35,3 +35,12 @@ export const requests = pgTable("requests", {
   index("requests_status_created_at_idx").on(table.status, table.createdAt),
   index("requests_requested_by_id_created_at_idx").on(table.requestedById, table.createdAt),
 ]);
+
+// Separate from the public request shape and from the mutable decision fields.
+export const requestReceipts = pgTable("request_receipts", {
+  via: text("via").notNull(),
+  actorId: text("actor_id").notNull(),
+  sourceId: text("source_id").notNull(),
+  inputHash: text("input_hash").notNull(),
+  requestId: uuid("request_id").notNull().references(() => requests.id),
+}, table => [primaryKey({ columns: [table.via, table.actorId, table.sourceId] })]);

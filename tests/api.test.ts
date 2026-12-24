@@ -7,6 +7,7 @@ vi.mock("@/lib/requests", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/requests")>()),
   listRequests: vi.fn(),
   createRequest: vi.fn(),
+  submitOnce: vi.fn(),
   decideRequest: vi.fn(),
 }));
 
@@ -14,7 +15,7 @@ import { POST as decidePost } from "../app/api/requests/[id]/decision/route";
 import { operations } from "../app/api/requests/openapi";
 import { GET, POST } from "../app/api/requests/route";
 import type { Operation } from "../lib/openapi";
-import { canDecide, createRequest, decideRequest, listRequests, type ApprovalRequest } from "../lib/requests";
+import { canDecide, createRequest, decideRequest, listRequests, SourceConflict, submitOnce, type ApprovalRequest } from "../lib/requests";
 
 const keyHeaders = (scopes: string) => ({
   "X-Floo-Auth-Method": "api_key",
@@ -117,6 +118,27 @@ describe("POST /api/requests", () => {
       expect.objectContaining({ kind: "api_key", id: "consumer-9" }),
       { title: "New laptop", category: "purchase", amount: 1499.5, justification: "Current one is five years old." },
     );
+  });
+
+  it("documents the current record on replay and conflicts for changed inputs", async () => {
+    const body = JSON.stringify({ sourceId: "po-1", title: "Boxes", category: "purchase", justification: "Stock" });
+    vi.mocked(submitOnce).mockResolvedValueOnce({ request: approved, replayed: true });
+    const replay = await post(body);
+    expect(replay.status).toBe(200);
+    await expectDocumented("createRequest", replay);
+    vi.mocked(submitOnce).mockRejectedValueOnce(new SourceConflict("Changed input"));
+    const conflict = await post(body);
+    expect(conflict.status).toBe(409);
+    await expectDocumented("createRequest", conflict);
+    expect(createRequest).not.toHaveBeenCalled();
+  });
+
+  it.each(["", "   ", "a".repeat(129), null])("rejects invalid sourceId %s", async sourceId => {
+    const response = await post(JSON.stringify({ sourceId, title: "Boxes", category: "purchase", justification: "Stock" }));
+    expect(response.status).toBe(400);
+    await expectDocumented("createRequest", response);
+    expect(submitOnce).not.toHaveBeenCalled();
+    expect(createRequest).not.toHaveBeenCalled();
   });
 
   it("answers an invalid category with 400 and the message the form shows", async () => {

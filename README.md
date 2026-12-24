@@ -23,7 +23,12 @@ scripts/test-postgres
 
 The test submits a request through the API handler. A second consumer sees an empty queue and the submitter gets 403 on a decision. Two authorized reviewers race to approve. One gets 200 and one gets 409. The test reruns the migrations, then fails a new migration in a temporary copy and verifies that the new column disappeared and the decision remained.
 
-Expect `PASS: 1 approved request, 1 conflicting decision, failed migration rolled back`. The template wraps its migrations in a transaction. An app rollback only changes which code serves traffic.
+The test also discards a submission response, rotates the simulated key, retries a source event and restarts Postgres. Look for both results.
+
+```text
+PASS: 1 approved request, 1 conflicting decision, failed migration rolled back
+PASS: 2 legacy rows, 1 request after retry, separate receipts for 2 consumers
+```
 
 The [test](tests/postgres.test.ts) uses a disposable Postgres database on a private Unix socket. It skips the hosted gateway and needs no keys. `floo dev` below uses your app's dev database instead.
 
@@ -56,9 +61,28 @@ floo apps invite rep@example.com --role member
 
 ## Verify dev
 
-Use a member account to submit a purchase. Have an admin approve it in `/queue`, then reopen the request as the member and check the reviewer, comment and time. The submit endpoint creates a new row on every call. Check the queue before resending after a timeout.
+Use a member account to submit a purchase. Have an admin approve it in `/queue`, then reopen the request as the member and check the reviewer, comment and time. For automated submissions, [save a source ID before sending](#retry-a-submission).
 
 If dev still serves the previous revision, check `floo status --json` and open the [failed migration log](https://getfloo.com/docs/guides/deploy-migration-failed) for the failed deploy ID. Restore any edited migration from Git and add a new one. Check schema compatibility before a [code rollback](https://getfloo.com/docs/guides/rollbacks).
+
+## Retry a submission
+
+Send this JSON to `POST /api/requests` with an app API key scoped to `api`. Store the source event ID with the original input before sending. Use a different ID for each new purchase.
+
+```json
+{"sourceId":"po-417","title":"Boxes","category":"purchase","justification":"Shipping","amount":35}
+```
+
+| Result | Next action |
+| --- | --- |
+| 201 | Save the new request ID. |
+| Timeout | Retry the same input and source ID as the same consumer. |
+| 200 | Use the original request ID and its current decision. |
+| 409 | Compare the original fields. The source ID is already in use for another payload. |
+
+`sourceId` accepts 1 to 128 ASCII letters, digits or `._:-`. A replacement key for the same consumer keeps the same history. A different consumer starts its own history. Decision rights come from the current caller. Without a source ID each submission creates a row.
+
+[Migration 0003](drizzle/0003_request_receipts.sql) adds a receipt table. The [handler](lib/requests.ts) saves the receipt and request in one transaction. Keep receipts for as long as senders can retry. Wait until every serving revision handles `sourceId` before enabling retries. Pause retries before rolling back to older code, which ignores the field. Check the queue manually for submissions made on older revisions.
 
 ## Customize
 
@@ -94,7 +118,7 @@ floo run --service web -- npm run seed
 
 **Roles.** Floo sends each signed-in person's role (`admin` or `member`) to the app. The server checks it on every page and action; hiding a button is never the permission.
 
-**Data model.** One `requests` table: title, category (`discount`, `purchase`, `access`, `time_off`, `other`), optional amount, justification, status (`pending`, `approved`, `rejected`), who submitted it, and who decided, when and with what comment. A request is decided once. A `users` table keeps the people who have signed in.
+**Data model.** The `requests` table records title, category (`discount`, `purchase`, `access`, `time_off`, `other`), optional amount, justification, status (`pending`, `approved`, `rejected`), who submitted it, and who decided, when and with what comment. A request is decided once. A `users` table keeps the people who have signed in.
 
 **API.** Call `/api` as yourself with your own floo key, or give a program an app API key with the `api` scope. With your floo key, your role decides what you can do: only admins approve or reject. An app API key also needs `approvals.decide` to approve or reject, and its consumer is recorded as the decider.
 

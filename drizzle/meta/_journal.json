@@ -22,6 +22,13 @@
       "when": 1793405224836,
       "tag": "0002_approval_queue",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1798133438556,
+      "tag": "0003_request_receipts",
+      "breakpoints": true
     }
   ]
 }

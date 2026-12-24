@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { CATEGORIES, STATUSES } from "@/lib/request-fields";
-import { DECIDE_SCOPE, DecisionInput, ListFilter, RequestInput } from "@/lib/requests";
+import { DECIDE_SCOPE, DecisionInput, ListFilter, SubmissionInput } from "@/lib/requests";
 import { ApiError, type Operation } from "@/lib/openapi";
 
 const actorVia = z.enum(["app", "api"]).meta({ description: '"app" for a signed-in person, "api" for an app API key.' });
@@ -45,9 +45,11 @@ export const operations: Operation[] = [
     method: "post",
     path: "/api/requests",
     operationId: "createRequest",
-    summary: "Submit a request on behalf of the key's consumer. It starts pending.",
-    request: RequestInput,
+    summary: "Submit a request. Reuse sourceId for the same event to recover a lost response.",
+    request: SubmissionInput,
     responses: {
+      200: { description: "Replay of a known sourceId. Returns the current decision.", schema: z.object({ request: RequestJson }) },
+      409: { description: "This caller reused a sourceId with different fields.", schema: ApiError },
       201: { description: "The created request.", schema: z.object({ request: RequestJson }) },
       400: { description: "The body is not JSON or a field is missing or invalid.", schema: ApiError },
     },
