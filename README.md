@@ -32,6 +32,22 @@ PASS: 2 legacy rows, 1 request after retry, separate receipts for 2 consumers
 
 The [test](tests/postgres.test.ts) uses a disposable Postgres database on a private Unix socket. It skips the hosted gateway and needs no keys. `floo dev` below uses your app's dev database instead.
 
+## Try a time-off request
+
+The same `scripts/test-postgres` command submits “Friday afternoon off” through
+the form action. It denies a member’s approval, hides the request from a second
+member and saves the admin’s decision. After a conflicting decision and a
+database restart, the requester still sees “Coverage confirmed.”
+
+```text
+PASS: 0.5 day approved, hidden from a second member, decision retained after restart
+```
+
+The test supplies synthetic session headers and substitutes for Next.js navigation
+and cache invalidation. Try the [staff workflow](https://getfloo.com/blog/how-to-build-a-time-off-tracker-with-claude)
+in dev to check sign-in. The amount records the length of leave. The template
+does not calculate balances or assign shifts.
+
 ## Deploy with your agent
 
 Open the [template page](https://getfloo.com/templates/approval-queue) or [create your own repository](https://github.com/getfloo/approval-queue-template/generate). For [Claude Code](https://getfloo.com/docs/guides/agent-setup#allow-floo-commands), [Codex](https://getfloo.com/docs/deploy/codex) or another agent with terminal access, start in a clone of your copy.
