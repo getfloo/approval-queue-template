@@ -1,10 +1,17 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { expect, it, vi } from "vitest";
+import { headers } from "next/headers";
+import { redirect } from "next/navigation";
+import { decide as reviewForm, submitRequest } from "@/app/actions";
+import { getIdentity } from "@/lib/identity";
 import { getRequest, listRequests } from "@/lib/requests";
 import { GET, POST } from "@/app/api/requests/route";
 import { POST as decide } from "@/app/api/requests/[id]/decision/route";
 
 vi.mock("server-only", () => ({}));
+vi.mock("next/headers", () => ({ headers: vi.fn() }));
+vi.mock("next/cache", () => ({ revalidatePath: vi.fn() }));
+vi.mock("next/navigation", () => ({ redirect: vi.fn(() => { throw new Error("redirect"); }) }));
 
 // Simulate verified gateway identity inside the handler. No HTTP server or keys.
 function request(id: string, body?: object, reviewer = false) {
@@ -162,4 +169,55 @@ it.skipIf(!local || !restarted)("reconciles the original purchase after both pro
   } finally {
     sender.close();
   }
+});
+
+// Model a signed-in page request at the server action boundary.
+function asUser(id: string, role: "member" | "admin") {
+  const session = new Headers({
+    "X-Floo-Auth-Method": "session",
+    "X-Floo-User-Id": id,
+    "X-Floo-User-Email": id + "@example.invalid",
+    "X-Floo-User-Role": role,
+  });
+  vi.mocked(headers).mockResolvedValue(session as Awaited<ReturnType<typeof headers>>);
+  return getIdentity();
+}
+
+it.skipIf(!local || restarted)("keeps a half-day request private and accepts one admin decision", async () => {
+  const employee = await asUser("alex", "member");
+  const leave = new FormData();
+  leave.set("title", "Friday afternoon off");
+  leave.set("category", "time_off");
+  leave.set("justification", "Casey covers the desk.");
+  leave.set("amount", "0.5");
+  await expect(submitRequest({}, leave)).rejects.toThrow("redirect");
+  const requests = await listRequests(employee);
+  expect(requests).toHaveLength(1);
+  const [saved] = requests;
+  expect(saved).toMatchObject({ category: "time_off", amount: 0.5, status: "pending" });
+  expect(redirect).toHaveBeenCalledWith("/requests/" + saved.id);
+
+  const decision = new FormData();
+  decision.set("decision", "approved");
+  decision.set("comment", "Coverage confirmed.");
+  expect(await reviewForm(saved.id, {}, decision)).toEqual({ error: "Only admins can approve or reject requests." });
+  const peer = await asUser("casey", "member");
+  expect(await getRequest(peer, saved.id)).toBeNull();
+  expect(await listRequests(peer)).toEqual([]);
+
+  const admin = await asUser("lee", "admin");
+  expect(await getRequest(admin, saved.id)).toMatchObject({ status: "pending" });
+  expect(await reviewForm(saved.id, {}, decision)).toEqual({});
+  decision.set("decision", "rejected");
+  decision.set("comment", "Late change");
+  expect(await reviewForm(saved.id, {}, decision)).toEqual({ error: "Someone already approved this request." });
+});
+
+it.skipIf(!local || !restarted)("reopens the original time-off decision after restart", async () => {
+  const employee = await asUser("alex", "member");
+  expect(await listRequests(employee)).toMatchObject([{
+    title: "Friday afternoon off", category: "time_off", amount: 0.5,
+    status: "approved", decidedById: "lee", decidedVia: "app",
+    decisionComment: "Coverage confirmed.", decidedAt: expect.any(Date),
+  }]);
 });

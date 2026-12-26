@@ -80,3 +80,8 @@ counts=$(local_db psql -XAt -v ON_ERROR_STOP=1 -c "
 [ "$counts" = "2|1|1|2" ] || { echo "Unexpected replay counts: $counts" >&2; exit 1; }
 echo "PASS: 2 legacy rows, 1 request after retry, separate receipts for 2 consumers"
 echo "PASS: sender resumed one purchase, late reply kept the approval"
+leave=$(local_db psql -XAt -v ON_ERROR_STOP=1 -c "
+  SELECT status, amount, decided_by_id, decision_comment FROM requests
+  WHERE requested_by_id='alex' AND category='time_off'")
+[ "$leave" = "approved|0.50|lee|Coverage confirmed." ] || { echo "Unexpected leave result: $leave" >&2; exit 1; }
+echo "PASS: 0.5 day approved, hidden from a second member, decision retained after restart"
